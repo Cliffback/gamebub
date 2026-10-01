@@ -178,9 +178,9 @@ class CartridgeController extends Module {
         currentRequestPort := romRequests.asUInt
 
         // Initial burst wait: 0 [extra] cycles if total waits is 2,
-        // otherwise 1.
+        // otherwise 1. Physical cartridge writes: always an address cycle + a data cycle (see RomStage0).
         val wait = Mux1H(romRequests, waitRomFirst)
-        when (wait === 2.U) {
+        when (wait === 2.U && !(romRequestWrite && !io.cartridge.isEmulated)) {
           waitCounter := 0.U
         } .otherwise {
           waitCounter := 1.U
@@ -225,7 +225,8 @@ class CartridgeController extends Module {
       io.cartridge.AHiDir := true.B
 
       val wait = Mux1H(currentRequestPort, waitRomFirst)
-      when (currentIsWrite && waitCounter === 0.U && wait =/= 2.U) {
+      val physicalWrite = currentIsWrite && !io.cartridge.isEmulated
+      when (currentIsWrite && waitCounter === 0.U && (wait =/= 2.U || physicalWrite)) {
         // If this is the second cycle of a two cycle initial wait, set WDATA output.
         io.cartridge.ADLoDir := true.B
         io.cartridge.ADLoOut := romRequestDataWrite
@@ -235,7 +236,11 @@ class CartridgeController extends Module {
         waitCounter := waitCounter - 1.U
         when (waitCounter === 0.U) {
           state := State.RomStage1
-          waitCounter := VecInit(1.U, 0.U, 0.U, 5.U)(wait)
+          // Physical cartridge writes: an address cycle, a data cycle (nWR high; e.g. EZ-Flash Omega
+          // needs the data set up before nWR falls), then nWR low for at least 2 cycles (a 1 cycle
+          // pulse is too short for some carts, e.g. a bootleg Emerald's ROM-area writes). This adds a
+          // cycle to physical ROM writes at 3 or 2 first-access waits.
+          waitCounter := Mux(physicalWrite, VecInit(1.U, 1.U, 1.U, 5.U)(wait), VecInit(1.U, 0.U, 0.U, 5.U)(wait))
           when (currentIsWrite) {
             reg_nWR := 0.U
           } .otherwise {
