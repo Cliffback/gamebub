@@ -168,6 +168,11 @@ mod settings {
                     "None", "Grid", "Stripe", "RGB Grid", "Shadow 1", "Shadow 2", "Shadow 3",
                 ],
             },
+            Entry::List {
+                name: "Audio Low-Pass Filter",
+                key: &keys::GB_AUDIO_LOWPASS,
+                choices: &["Off", "5 kHz", "8 kHz"],
+            },
         ],
     };
 
@@ -202,6 +207,11 @@ mod settings {
                     "Scanlines - Light",
                     "Scanlines - Dark",
                 ],
+            },
+            Entry::List {
+                name: "Audio Low-Pass Filter",
+                key: &keys::GBA_AUDIO_LOWPASS,
+                choices: &["Off", "5 kHz", "8 kHz"],
             },
         ],
     };
