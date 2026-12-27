@@ -51,17 +51,6 @@ set_false_path -setup -hold -to [get_pins -hierarchical *bufgmux_av/S1]
 ########################################
 # These paths are otherwise unconstrained, so placement decides whether a
 # slow physical flashcart meets its read/write window. Keep them short.
-set cart_data_ports [get_ports -quiet {cart_bank0[*] cart_bank1[*] cart_bank2[*]}]
-set cart_addr_ports [get_ports -quiet {cart_bank0[*] cart_bank1[*] cart_bank2[*] cart_bank0_dir cart_bank1_dir cart_bank2_dir}]
-set cart_strobe_ports [get_ports -quiet {cart_bank3[0] cart_bank3[1] cart_bank3[2] cart_pin30}]
-set cart_capture_pins [get_pins -quiet -hierarchical -filter {NAME =~ *gba/cart/regReadData_reg*/D}]
-set cart_strobe_cells [get_cells -quiet -hierarchical -filter {NAME =~ *gba/cart/reg_nCS_reg* || NAME =~ *gba/cart/reg_nCS2_reg* || NAME =~ *gba/cart/reg_nRD_reg* || NAME =~ *gba/cart/reg_nWR_reg*}]
-if {[llength $cart_data_ports] > 0 && [llength $cart_capture_pins] > 0} {
-  set_max_delay 5.0 -datapath_only -from $cart_data_ports -to $cart_capture_pins
-}
-if {[llength $cart_strobe_cells] > 0 && [llength $cart_strobe_ports] > 0} {
-  set_max_delay 6.0 -datapath_only -from $cart_strobe_cells -to $cart_strobe_ports
-}
-if {[llength $cart_addr_ports] > 0} {
-  set_max_delay 48.0 -datapath_only -from [all_registers] -to $cart_addr_ports
-}
+set_max_delay 5.0 -datapath_only -from [get_ports {cart_bank0[*] cart_bank1[*] cart_bank2[*]}] -to [get_pins -quiet -hierarchical -filter {NAME =~ *gba/cart/regReadData_reg*/D}]
+set_max_delay 6.0 -datapath_only -from [get_cells -quiet -hierarchical -filter {NAME =~ *gba/cart/reg_nCS_reg* || NAME =~ *gba/cart/reg_nCS2_reg* || NAME =~ *gba/cart/reg_nRD_reg* || NAME =~ *gba/cart/reg_nWR_reg*}] -to [get_ports {cart_bank3[0] cart_bank3[1] cart_bank3[2] cart_pin30}]
+set_max_delay 48.0 -datapath_only -from [all_registers] -to [get_ports {cart_bank0[*] cart_bank1[*] cart_bank2[*] cart_bank0_dir cart_bank1_dir cart_bank2_dir}]
