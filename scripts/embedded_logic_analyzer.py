@@ -1,6 +1,5 @@
 import argparse
 import base64
-from serial import Serial
 import sys
 import time
 import math
@@ -8,6 +7,12 @@ import json
 import re
 from typing import Optional
 from vcd import VCDWriter # pyvcd
+
+REQUEST_TYPE_VENDOR_OUT = 0x41
+REQUEST_TYPE_VENDOR_IN = 0xC1
+REQUEST_FPGA_READ = 9
+REQUEST_FPGA_WRITE = 10
+FPGA_TRANSFER_CHUNK = 256
 
 REG_SAMPLE_WIDTH = 0x0
 REG_SAMPLE_DEPTH = 0x4
@@ -75,26 +80,15 @@ class Log:
                 print("  <-- TRIGGER", end="")
             print()
 
-class EmbeddedLogicAnalyzer:
-    def __init__(self, serial: Serial, base_address: int, metadata) -> None:
+class SerialTransport:
+    def __init__(self, serial) -> None:
         self.serial = serial
-        self.base_address = base_address
-        
-        self.signals = []
-        for raw in metadata["signals"]:
-            signal = Signal()
-            signal.name = raw["name"]
-            signal.offset = raw["offset"]
-            signal.width = raw["width"]
-            signal.variants = {x[0]: x[1] for x in raw["variants"]}
-            self.signals.append(signal)
-
         # Discard whatever's in the buffer first
         self.serial.timeout = 0.1
         data = self.serial.read(4096)
         self.serial.timeout = None
 
-    def run_command(self, command: str) -> str:
+    def run_command(self, command: str) -> bytes:
         self.serial.write(b">" + command.encode() + b"\n")
         while True:
             response = self.serial.readline()
@@ -116,11 +110,78 @@ class EmbeddedLogicAnalyzer:
     def fpga_write(self, address: int, data: bytes) -> None:
         max_clock_mhz = 40
         word_size = 32
-        data = base64.b64encode(data)
-        command = f"fpga_write,{hex(address)},{word_size},{max_clock_mhz}," + data.decode()
+        encoded = base64.b64encode(data)
+        command = f"fpga_write,{hex(address)},{word_size},{max_clock_mhz}," + encoded.decode()
         output = self.run_command(command)
         if not output.startswith(b"ok"):
             raise Exception("Write failed: " + output.decode())
+
+
+class UsbTransport:
+    def __init__(self, device=None) -> None:
+        if device is None:
+            import usb.core
+            device = usb.core.find(idVendor=0x1209, idProduct=0xB010)
+            if device is None:
+                raise SystemExit("Device not found (USB 1209:B010)")
+        self.device = device
+
+    def fpga_read(self, address: int, length: int) -> bytes:
+        if length <= 0 or length % 4 != 0:
+            raise ValueError("length must be a positive multiple of 4")
+        output = bytearray()
+        current = address
+        remaining = length
+        while remaining > 0:
+            chunk = min(FPGA_TRANSFER_CHUNK, remaining)
+            data = self.device.ctrl_transfer(
+                bmRequestType=REQUEST_TYPE_VENDOR_IN,
+                bRequest=REQUEST_FPGA_READ,
+                wValue=current & 0xFFFF,
+                wIndex=(current >> 16) & 0xFFFF,
+                data_or_wLength=chunk,
+            )
+            if len(data) != chunk:
+                raise Exception(f"Short FPGA read: expected {chunk} bytes, got {len(data)}")
+            output.extend(data)
+            current += chunk
+            remaining -= chunk
+        return bytes(output)
+
+    def fpga_write(self, address: int, data: bytes) -> None:
+        if not data or len(data) % 4 != 0:
+            raise ValueError("data must be a non-empty multiple of 4")
+        for offset in range(0, len(data), FPGA_TRANSFER_CHUNK):
+            chunk = data[offset:offset + FPGA_TRANSFER_CHUNK]
+            current = address + offset
+            self.device.ctrl_transfer(
+                bmRequestType=REQUEST_TYPE_VENDOR_OUT,
+                bRequest=REQUEST_FPGA_WRITE,
+                wValue=current & 0xFFFF,
+                wIndex=(current >> 16) & 0xFFFF,
+                data_or_wLength=chunk,
+            )
+
+
+class EmbeddedLogicAnalyzer:
+    def __init__(self, transport, base_address: int, metadata) -> None:
+        self.transport = transport
+        self.base_address = base_address
+
+        self.signals = []
+        for raw in metadata["signals"]:
+            signal = Signal()
+            signal.name = raw["name"]
+            signal.offset = raw["offset"]
+            signal.width = raw["width"]
+            signal.variants = {x[0]: x[1] for x in raw["variants"]}
+            self.signals.append(signal)
+
+    def fpga_read(self, address: int, length: int) -> bytes:
+        return self.transport.fpga_read(address, length)
+
+    def fpga_write(self, address: int, data: bytes) -> None:
+        self.transport.fpga_write(address, data)
 
     def read_register(self, address: int) -> int:
         data = self.fpga_read(self.base_address + address, 4)
@@ -225,9 +286,9 @@ def pad_hex(value: int, max_value: int) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(prog="EmbeddedLogicAnalyzer")
-    parser.add_argument("--serial", required=True, help="Path to serial device")
+    parser.add_argument("--serial", help="Path to serial device (default: USB 1209:B010)")
     parser.add_argument("--metadata", required=True, help="Path to ELA metadata JSON file")
-    parser.add_argument("--address", type=lambda x: int(x, 0), help="Base address of ELA", default="0x3000_0000")
+    parser.add_argument("--address", type=lambda x: int(x, 0), help="Base address of ELA", default=0x2000_0000)
     parser.add_argument("--output", help="Path to output VCD file")
     parser.add_argument("--post", type=int, help="Number of post-trigger samples to collect", default=0)
     parser.add_argument("triggers", nargs="*", help="List of triggers: <signal>=<match0>[,<match1>]")
@@ -266,8 +327,12 @@ def main() -> None:
         triggers.append((signal_index, match0, match1))
 
     # Instantiate EmbeddedLogicAnalyzer
-    serial = Serial(args.serial)
-    ela = EmbeddedLogicAnalyzer(serial, args.address, metadata)
+    if args.serial:
+        from serial import Serial
+        transport = SerialTransport(Serial(args.serial))
+    else:
+        transport = UsbTransport()
+    ela = EmbeddedLogicAnalyzer(transport, args.address, metadata)
 
     # Configure and arm
     for i in range(len(ela.signals)):

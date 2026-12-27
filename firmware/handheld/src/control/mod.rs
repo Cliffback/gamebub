@@ -2,11 +2,15 @@
 
 use std::time::Duration;
 
+use esp_idf_svc::hal::units::Hertz;
 use esp_idf_svc::timer::EspTaskTimerService;
 
 use crate::{
     device::{
-        drivers::usb::{self, control::Request},
+        drivers::{
+            fpga,
+            usb::{self, control::Request},
+        },
         Device,
     },
     hwinfo,
@@ -29,6 +33,9 @@ const REQUEST_GAMEPAD_DATA: u8 = 6;
 
 const REQUEST_LCD_DEBUG: u8 = 8;
 
+pub const REQUEST_FPGA_READ: u8 = 9;
+pub const REQUEST_FPGA_WRITE: u8 = 10;
+
 /// Handle a control request where data is sent to the host (IN).
 pub fn handle_control_in<'a>(request: &Request, buf: &'a mut [u8]) -> Result<&'a [u8], ()> {
     match request.request {
@@ -42,6 +49,24 @@ pub fn handle_control_in<'a>(request: &Request, buf: &'a mut [u8]) -> Result<&'a
             buf[15] = crate::fwinfo::FIRMWARE_VERSION.major;
             buf[16..24].copy_from_slice(&crate::fwinfo::GIT_COMMIT_BYTES[0..8]);
             Ok(&buf[0..24])
+        }
+        REQUEST_FPGA_READ => {
+            let length = request.length as usize;
+            if length == 0 || length > 512 || length % 4 != 0 {
+                return Err(());
+            }
+            let address = ((request.index as u32) << 16) | (request.value as u32);
+            let mut device = Device::lock();
+            device
+                .fpga
+                .spi_read(
+                    Some(Hertz(10_000_000)),
+                    fpga::SpiCommand::new(fpga::FpgaSpiWordSize::Bits32),
+                    address,
+                    &mut buf[..length],
+                )
+                .map_err(|_| ())?;
+            Ok(&buf[..length])
         }
         _ => Err(()),
     }
@@ -161,6 +186,23 @@ pub fn handle_control_out(request: &Request, buf: &[u8]) -> Result<(), ()> {
                 axis_rz: i16::from_le_bytes(data[14..16].try_into().unwrap()),
             };
             worker::send(worker::Message::GamepadInput(GamepadId(id), data));
+            Ok(())
+        }
+        REQUEST_FPGA_WRITE => {
+            if buf.is_empty() || buf.len() % 4 != 0 {
+                return Err(());
+            }
+            let address = ((request.index as u32) << 16) | (request.value as u32);
+            let mut device = Device::lock();
+            device
+                .fpga
+                .spi_write(
+                    None,
+                    fpga::SpiCommand::new(fpga::FpgaSpiWordSize::Bits32),
+                    address,
+                    buf,
+                )
+                .map_err(|_| ())?;
             Ok(())
         }
         _ => Err(()),

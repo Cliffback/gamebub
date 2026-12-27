@@ -26,6 +26,7 @@ pub trait Bitstream {
 
 pub fn program_fpga(path: &Path) {
     log::info!("Loading bitstream {}", path.display());
+    log::info!("FPGA bitstream: {}", path.display());
     led::LedController::set_behavior(led::LedBehavior::LOADING);
     let mut device = Device::lock();
     let display_mode = device.get_display_mode();
@@ -67,7 +68,9 @@ pub fn program_fpga(path: &Path) {
 
 pub fn initial_program_boot(device: &mut Device) -> anyhow::Result<()> {
     use anyhow::Context as _;
-    let file = crate::util::open_system_file("boot.bit.hs").context("Failed to read bitstream")?;
+    let path = crate::util::get_system_file_path("boot.bit.hs");
+    log::info!("FPGA bitstream: {}", path.display());
+    let file = File::open(&path).context("Failed to read bitstream")?;
     let mut bitstream = heatshrink_decompress_stream(file);
 
     device
