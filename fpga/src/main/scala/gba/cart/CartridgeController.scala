@@ -91,8 +91,6 @@ class CartridgeController extends Module {
 
   val state = RegInit(State.Idle)
   val regReadData = Reg(UInt(16.W))
-  /// Write data of the current cartridge RAM access (held on the bus after nWR rises).
-  val regRamWriteData = Reg(UInt(8.W))
   val isRequestDone = WireDefault(false.B)
   val regWaitControl = RegInit(0.U.asTypeOf(new WaitstateControl))
   val waitRomFirst = Seq(regWaitControl.ws0First, regWaitControl.ws1First, regWaitControl.ws2First)
@@ -112,11 +110,38 @@ class CartridgeController extends Module {
   io.busTargetRam.dataRead := regReadData
 
   // Control signals come directly from registers to avoid glitches.
-  // TODO: see if ADLoOut / AHiOut can also come from registers
   val reg_nCS = RegInit(1.U(1.W))
   val reg_nRD = RegInit(1.U(1.W))
+  val next_nRD = WireDefault(reg_nRD)
+  reg_nRD := next_nRD
   val reg_nWR = RegInit(1.U(1.W))
   val reg_nCS2 = RegInit(1.U(1.W))
+
+  // Physical cartridge pins. Everything comes straight from a register that drives only its pin, so
+  // that it can be placed in the I/O block: no glitches, and no dependence on placement and routing.
+  // The address and write data are registered at the end of the cycle in which they are requested.
+  // nCS, nCS2 and nWR change half a cycle later (falling edge), so that the address is stable around
+  // the falling edge of nCS / nCS2, and the write data around both edges of nWR. nRD doesn't have the
+  // extra half cycle, because read data is sampled on the same clock edge that raises it.
+  val physical = !io.cartridge.isEmulated
+  val pinADLo = Reg(UInt(16.W))
+  val pinAHi = Reg(UInt(8.W))
+  val pinADLoDir = RegInit(false.B)
+  val pinAHiDir = RegInit(false.B)
+  val pin_nRD = RegInit(1.U(1.W))
+  pin_nRD := next_nRD | io.cartridge.isEmulated
+  val fallingClock = (!clock.asBool).asClock
+  val pin_nCS = withClock(fallingClock) { RegNext(reg_nCS | io.cartridge.isEmulated, 1.U(1.W)) }
+  val pin_nCS2 = withClock(fallingClock) { RegNext(reg_nCS2 | io.cartridge.isEmulated, 1.U(1.W)) }
+  val pin_nWR = withClock(fallingClock) { RegNext(reg_nWR | io.cartridge.isEmulated, 1.U(1.W)) }
+  io.cartridge.pins.nCS := pin_nCS
+  io.cartridge.pins.nCS2 := pin_nCS2
+  io.cartridge.pins.nRD := pin_nRD
+  io.cartridge.pins.nWR := pin_nWR
+  io.cartridge.pins.ADLoOut := pinADLo
+  io.cartridge.pins.ADLoDir := pinADLoDir
+  io.cartridge.pins.AHiOut := pinAHi
+  io.cartridge.pins.AHiDir := pinAHiDir
 
   // Cartridge port
   io.cartridge.phi := 0.U  // TODO
@@ -190,23 +215,21 @@ class CartridgeController extends Module {
         currentAddress := romRequestAddress
         currentIsWrite := romRequestWrite
         currentRequestPort := romRequests.asUInt
+        pinADLo := romRequestAddress(15, 0)
+        pinADLoDir := physical
+        pinAHi := romRequestAddress(23, 16)
+        pinAHiDir := physical
 
         // Initial burst wait: 0 [extra] cycles if total waits is 2,
-        // otherwise 1. Physical cartridge writes always have an address cycle + a data cycle
+        // otherwise 1. Physical cartridges always have two cycles: nCS falls in the middle of the
+        // first, which leaves 1.5 cycles before nRD, and writes need an address cycle + a data cycle
         // (see RomStage0).
-        val physicalWrite = !io.cartridge.isEmulated && romRequestWrite
-        waitCounter := Mux(initialRomWait === 2.U && !physicalWrite, 0.U, 1.U)
+        waitCounter := Mux(initialRomWait === 2.U && !physical, 0.U, 1.U)
       }
     } .elsewhen (ramTarget.request && reg_nCS2 === 1.U) {
       logger.debug(cf"Start Ram request addr=${ramTarget.address(15, 0)}%x wr=${ramTarget.write}")
 
-      // Put the address on the bus now, while nCS2 is still high: a physical Flash chip latches the
-      // address when nCS2/nWR fall at the start of RamStage0, so it must already be stable then.
       // Note: we don't signal emuCart write until we have the write data, in RamStage0
-      when (!io.cartridge.isEmulated) {
-        io.cartridge.ADLoOut := ramTarget.address(15, 0)
-        io.cartridge.ADLoDir := true.B
-      }
 
       when (io.enable) {
         state := State.RamStage0
@@ -216,10 +239,13 @@ class CartridgeController extends Module {
         when (ramTarget.write) {
           reg_nWR := !io.cartridge.isEmulated
         } .otherwise {
-          reg_nRD := !io.cartridge.isEmulated
+          next_nRD := !io.cartridge.isEmulated
         }
         currentAddress := ramTarget.address
         currentIsWrite := ramTarget.write
+        pinADLo := ramTarget.address(15, 0)
+        pinADLoDir := physical
+        pinAHiDir := false.B
       }
     } .otherwise {
       when (io.enable) {
@@ -245,6 +271,11 @@ class CartridgeController extends Module {
 
       when (io.enable) {
         waitCounter := waitCounter - 1.U
+        when (currentIsWrite) {
+          // Replaces the address after nCS has latched it, and stays until the next request.
+          pinADLo := romRequestDataWrite
+          pinADLoDir := physical
+        }
         when (waitCounter === 0.U) {
           state := State.RomStage1
           // Physical cartridge reads at the common 3-wait setting take one extra cycle: 2 address
@@ -261,7 +292,8 @@ class CartridgeController extends Module {
           when (currentIsWrite) {
             reg_nWR := 0.U
           } .otherwise {
-            reg_nRD := 0.U
+            next_nRD := 0.U
+            pinADLoDir := false.B
           }
         }
       }
@@ -281,7 +313,7 @@ class CartridgeController extends Module {
         when (waitCounter === 0.U) {
           state := State.RomStage2
           regReadData := io.cartridge.ADLoIn
-          reg_nRD := 1.U
+          next_nRD := 1.U
           reg_nWR := 1.U
           doLatchReadData := true.B
 
@@ -293,25 +325,6 @@ class CartridgeController extends Module {
       }
     }
     is (State.RomStage2) {
-      // There's a write data hold time requirement:
-      // we need to keep the write data on the bus after nWR goes high
-      // (the GBA keeps it on the bus for ~1/2 cycle, and then switches to the
-      //  next request's address)
-      // The proper way to do this would probably be to use an actual DDR output,
-      // but it's difficult (or impossible?) to time, so we'll have to hope this
-      // works well enough.
-      when (!io.cartridge.isEmulated && clock.asBool) {
-        when (currentIsWrite) {
-          io.cartridge.ADLoDir := true.B
-          io.cartridge.ADLoOut := romRequestDataWrite
-        } .otherwise {
-          io.cartridge.ADLoDir := false.B
-        }
-        io.cartridge.AHiOut := currentAddress(23, 16)
-        io.cartridge.AHiDir := true.B
-      }
-
-
       when (io.cartridge.isEmulated && doLatchReadData) {
         io.busTargetRom.dataRead := io.cartridge.ADLoIn
         io.cartridge.reqEnd := true.B
@@ -338,7 +351,7 @@ class CartridgeController extends Module {
           when (romRequestWrite) {
             reg_nWR := 0.U
           } .otherwise {
-            reg_nRD := 0.U
+            next_nRD := 0.U
           }
           currentAddress := romRequestAddress
           currentIsWrite := romRequestWrite
@@ -348,6 +361,13 @@ class CartridgeController extends Module {
             waitCounter := 0.U  // 1 wait state
           } .otherwise {
             waitCounter := Mux1H(currentRequestPort, Seq(1.U, 3.U, 7.U))
+          }
+          when (physical && romRequestWrite) {
+            // The write data only arrives in the next cycle, and has to be on the bus before nWR
+            // falls: go through the data cycle again (nCS stays low, so the address isn't latched).
+            state := State.RomStage0
+            waitCounter := 1.U
+            reg_nWR := 1.U
           }
         }
       } .elsewhen (!romRequestNextSequential || (hasRomRequest && !romRequestSequential)) {
@@ -378,17 +398,18 @@ class CartridgeController extends Module {
       when (io.enable) {
         state := State.RamStage1
         waitCounter := VecInit(2.U, 1.U, 0.U, 6.U)(regWaitControl.sram)
-        // Physical cartridges: a Flash chip latches the address when /WE falls, so drive A0-15 and the
-        // data for this whole cycle first (the AD bus may have been turning around from a ROM read),
-        // then pull nWR low.
+        // Physical cartridges: a Flash chip latches the address when /WE falls, so drive A0-15 for
+        // this whole cycle first, then the data, and then pull nWR low (half a cycle after the data).
         when (currentIsWrite && !io.cartridge.isEmulated) {
           reg_nWR := 0.U
+          pinAHi := ramTarget.dataWrite
+          pinAHiDir := true.B
         }
         // Likewise nRD must fall after nCS2: some carts (e.g. insideGadgets) latch the address of a
         // Flash ID read when nRD falls with nCS2 already low. If both fall together they return the
         // previously latched ID byte (09 09 instead of 09 C2) and games report a wrong save type.
         when (!currentIsWrite && !io.cartridge.isEmulated) {
-          reg_nRD := 0.U
+          next_nRD := 0.U
         }
       }
     }
@@ -401,7 +422,6 @@ class CartridgeController extends Module {
       }
 
       io.cartridge.reqEnd := waitCounter === 0.U
-      regRamWriteData := ramTarget.dataWrite
       when (io.enable) {
         waitCounter := waitCounter - 1.U
         // Physical cartridges: end the write pulse one cycle early, so the address and data stay
@@ -413,7 +433,7 @@ class CartridgeController extends Module {
           state := State.RamStage2
           regReadData := io.cartridge.AHiIn
           reg_nWR := 1.U
-          reg_nRD := 1.U
+          next_nRD := 1.U
           // XXX: nCS2 should go back high on the *falling* edge of the next cycle
           // TODO: use requestSplitForceNextSequential to determine if nCS2 goes back high
           reg_nCS2 := 1.U
@@ -421,17 +441,6 @@ class CartridgeController extends Module {
       }
     }
     is (State.RamStage2) {
-      // Hold time: nWR/nRD (and nCS2) just went high, and a physical Flash chip latches write data on
-      // that rising edge. Keep the address and write data on the bus for ~1/2 cycle (as for ROM
-      // writes in RomStage2); a following request (if any) takes over the bus in the second half.
-      when (!io.cartridge.isEmulated && clock.asBool) {
-        io.cartridge.ADLoOut := currentAddress(15, 0)
-        io.cartridge.ADLoDir := true.B
-        when (currentIsWrite) {
-          io.cartridge.AHiOut := regRamWriteData
-          io.cartridge.AHiDir := true.B
-        }
-      }
       ramTarget.done := true.B
       // nRD/NRW went back high
       when (ramTarget.request && ramTarget.sequential) {
@@ -446,10 +455,13 @@ class CartridgeController extends Module {
           when (ramTarget.write) {
             reg_nWR := !io.cartridge.isEmulated
           } .otherwise {
-            reg_nRD := !io.cartridge.isEmulated
+            next_nRD := !io.cartridge.isEmulated
           }
           currentAddress := ramTarget.address
           currentIsWrite := ramTarget.write
+          pinADLo := ramTarget.address(15, 0)
+          pinADLoDir := physical
+          pinAHiDir := false.B
         }
       } .otherwise {
         // Not getting another request this cycle, end burst.
@@ -466,7 +478,7 @@ class CartridgeController extends Module {
     state := State.Idle
     reg_nCS := 1.U
     reg_nCS2 := 1.U
-    reg_nRD := 1.U
+    next_nRD := 1.U
     reg_nWR := 1.U
   }
   when (immediateRomStart) {
