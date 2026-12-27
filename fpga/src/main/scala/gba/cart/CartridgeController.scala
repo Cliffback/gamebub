@@ -212,11 +212,11 @@ class CartridgeController extends Module {
         state := State.RamStage0
         reg_nCS2 := 0.U
         // XXX: nRD/nWR are supposed to go low on the *falling* edge of the next cycle
-        // Physical cartridges: nWR only goes low after RamStage0 (see there).
+        // Physical cartridges: nWR/nRD only go low after RamStage0 (see there).
         when (ramTarget.write) {
           reg_nWR := !io.cartridge.isEmulated
         } .otherwise {
-          reg_nRD := 0.U
+          reg_nRD := !io.cartridge.isEmulated
         }
         currentAddress := ramTarget.address
         currentIsWrite := ramTarget.write
@@ -385,6 +385,12 @@ class CartridgeController extends Module {
         when (currentIsWrite && !io.cartridge.isEmulated) {
           reg_nWR := 0.U
         }
+        // Likewise nRD must fall after nCS2: some carts (e.g. insideGadgets) latch the address of a
+        // Flash ID read when nRD falls with nCS2 already low. If both fall together they return the
+        // previously latched ID byte (09 09 instead of 09 C2) and games report a wrong save type.
+        when (!currentIsWrite && !io.cartridge.isEmulated) {
+          reg_nRD := 0.U
+        }
       }
     }
     is (State.RamStage1) {
@@ -441,7 +447,7 @@ class CartridgeController extends Module {
           when (ramTarget.write) {
             reg_nWR := !io.cartridge.isEmulated
           } .otherwise {
-            reg_nRD := 0.U
+            reg_nRD := !io.cartridge.isEmulated
           }
           currentAddress := ramTarget.address
           currentIsWrite := ramTarget.write
