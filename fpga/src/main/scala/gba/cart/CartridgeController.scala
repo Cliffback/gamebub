@@ -240,7 +240,10 @@ class CartridgeController extends Module {
           // needs the data set up before nWR falls), then nWR low for at least 2 cycles (a 1 cycle
           // pulse is too short for some carts, e.g. a bootleg Emerald's ROM-area writes). This adds a
           // cycle to physical ROM writes at 3 or 2 first-access waits.
-          waitCounter := Mux(physicalWrite, VecInit(1.U, 1.U, 1.U, 5.U)(wait), VecInit(1.U, 0.U, 0.U, 5.U)(wait))
+          // Physical cartridge reads at the common 3-wait setting: 2 address cycles, then nRD low for 2.
+          val longReadStrobe = !io.cartridge.isEmulated && !currentIsWrite && wait === 1.U
+          waitCounter := Mux(longReadStrobe, 1.U,
+            Mux(physicalWrite, VecInit(1.U, 1.U, 1.U, 5.U)(wait), VecInit(1.U, 0.U, 0.U, 5.U)(wait)))
           when (currentIsWrite) {
             reg_nWR := 0.U
           } .otherwise {
