@@ -79,6 +79,7 @@ class SimGba(physicalCart: Boolean = false, slowCart: Boolean = false, physicalF
   val gba = Module(new GBA())
   gba.io.enable <> io.enable
   gba.io.configGBPlayer := io.configGBPlayer
+  gba.io.configCartDebug := 0.U(16.W)
   gba.io.ppu <> io.ppu
   gba.io.keypad <> io.keypad
   gba.io.apu <> io.apu

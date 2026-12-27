@@ -6,6 +6,7 @@ import gba.GBA
 import gba.cart.emu.EmulatedCartridge
 import HandheldGba.CommandState
 import lib.audio.AudioFilterChain
+import lib.debug.EmbeddedLogicAnalyzer
 import lib.mem.{MemoryArbiter, MemoryInterface, MemoryMap, PipelineInterfaceBridge, PipelineMemoryInterface, RegisterMap}
 import lib.mem.PipelineMemoryArbiter
 import lib.mem.PipelineMemoryBurstCdc
@@ -77,6 +78,31 @@ object HandheldGba {
     val idle, busy, error, done = Value
   }
 
+  /// Signals captured by the optional embedded logic analyzer (GAMEBUB_ELA=1).
+  class ElaSignals extends Bundle {
+    val nCS = Bool()
+    val nCS2 = Bool()
+    val nRD = Bool()
+    val nWR = Bool()
+    val phi = Bool()
+    val adLoIn = UInt(16.W)
+    val adLoOut = UInt(16.W)
+    val adLoDir = Bool()
+    val aHiIn = UInt(8.W)
+    val aHiOut = UInt(8.W)
+    val aHiDir = Bool()
+    val cartState = UInt(3.W)
+    val waitCounter = UInt(4.W)
+    val currentAddress = UInt(24.W)
+    val currentIsWrite = Bool()
+    val reqStart = Bool()
+    val reqEnd = Bool()
+    val reqRom = Bool()
+    val reqWrite = Bool()
+    val reqAddress = UInt(24.W)
+    val coreEnable = Bool()
+  }
+
   val mmcmVcoHz = 50_000_000.toDouble / 3 * 56.375
 }
 
@@ -145,6 +171,19 @@ class HandheldGba extends Module with Core {
   val configRegEmuCart = RegInit(0.U.asTypeOf(new EmulatedCartridge.Config))
   val configRegRomSize = RegInit(0.U(25.W))
   val configRegGBPlayer = RegInit(0.U(1.W))
+  /** Cartridge debug/tuning configuration (host register 0x0010).
+    *
+    * Bit definitions:
+    *  - bit 0: safe physical save-read bus-hold precharge. Drives AHiOut = 0xFF in the cycle that
+    *           starts a physical RAM read (nCS2 high), only when nCS (ROM) is high and the access is
+    *           a read.
+    *  - bits [3:1]: extra wait cycles (0..7) added to physical save reads.
+    *  - bit 4: disable physical ROM long nRD strobe (legacy read timing).
+    *  - bit 5: legacy physical ROM write timing (before the combined address+data cycle fix).
+    *
+    * Reset default 16'h0001 enables the safe precharge.
+    */
+  val configRegCartDebug = RegInit(1.U(16.W))
   /** Audio low-pass filter: 0 = off, 1 = 5 kHz, 2 = 8 kHz. */
   val configRegAudioLowpass = RegInit(0.U(2.W))
   val configRegImuGyroZ = RegInit(0.U(12.W))
@@ -197,6 +236,8 @@ class HandheldGba extends Module with Core {
   val biosInterface = Wire(new MemoryInterface(addressWidth = 14, dataWidth = 32)) // 16 KiB
   val colorCorrectInterface = Wire(new MemoryInterface(addressWidth = 16, dataWidth = 16))
   val commandInterface = Wire(new MemoryInterface(addressWidth = 16, dataWidth = 32))
+  val enableEla = sys.env.get("GAMEBUB_ELA").contains("1")
+  val elaInterface = if (enableEla) Some(Wire(new MemoryInterface(addressWidth = 24, dataWidth = 32))) else None
   val memoryMap = MemoryMap(
     addressWidth = 32,
     dataWidth = 32,
@@ -207,7 +248,7 @@ class HandheldGba extends Module with Core {
       0x4.U(4.W) -> sramHost,
       0x5.U(4.W) -> colorCorrectInterface,
       0xF0.U(8.W) -> commandInterface,
-    ))
+    ) ++ elaInterface.toSeq.map(iface => 0x2.U(4.W) -> iface))
   io.host.mem.unsafe :<>= memoryMap.unsafe
   memoryMap.writeStrobe := "b1111".U
 
@@ -221,6 +262,7 @@ class HandheldGba extends Module with Core {
         0x0004 -> RegisterMap.Entry.rw(configRegRomSize),
         0x0008 -> RegisterMap.Entry.rw(configRegGBPlayer),
         0x000C -> RegisterMap.Entry.rw(configRegAudioLowpass),
+        0x0010 -> RegisterMap.Entry.rw(configRegCartDebug),
         0x0100 -> RegisterMap.Entry.rw(configRegImuGyroZ),
         0x0104 -> RegisterMap.Entry.rw(configRegImuAccelX),
         0x0108 -> RegisterMap.Entry.rw(configRegImuAccelY),
@@ -314,6 +356,7 @@ class HandheldGba extends Module with Core {
   }
 
   gba.io.configGBPlayer := configRegGBPlayer.asBool
+  gba.io.configCartDebug := configRegCartDebug
   when (gba.io.configGBPlayer && gba.io.gbpRumble) {
     io.input.rumble.get := true.B
   }
@@ -423,6 +466,39 @@ class HandheldGba extends Module with Core {
     emuCart.io.interface.reqWrite := DontCare
     emuCart.io.interface.reqAddress := DontCare
     emuCart.io.interface.reqEnd := false.B
+  }
+
+  // Optional embedded logic analyzer on the cartridge bus (build with GAMEBUB_ELA=1).
+  if (enableEla) {
+    import chisel3.util.experimental.BoringUtils
+    val dbg = Wire(new HandheldGba.ElaSignals)
+    dbg.nCS := gba.io.cartridge.nCS
+    dbg.nCS2 := gba.io.cartridge.nCS2
+    dbg.nRD := gba.io.cartridge.nRD
+    dbg.nWR := gba.io.cartridge.nWR
+    dbg.phi := gba.io.cartridge.phi
+    dbg.adLoIn := gba.io.cartridge.ADLoIn
+    dbg.adLoOut := gba.io.cartridge.ADLoOut
+    dbg.adLoDir := gba.io.cartridge.ADLoDir
+    dbg.aHiIn := gba.io.cartridge.AHiIn
+    dbg.aHiOut := gba.io.cartridge.AHiOut
+    dbg.aHiDir := gba.io.cartridge.AHiDir
+    dbg.cartState := BoringUtils.bore(gba.cart.state).asUInt
+    dbg.waitCounter := BoringUtils.bore(gba.cart.waitCounter)
+    dbg.currentAddress := BoringUtils.bore(gba.cart.currentAddress)
+    dbg.currentIsWrite := BoringUtils.bore(gba.cart.currentIsWrite)
+    dbg.reqStart := gba.io.cartridge.reqStart
+    dbg.reqEnd := gba.io.cartridge.reqEnd
+    dbg.reqRom := gba.io.cartridge.reqRom
+    dbg.reqWrite := gba.io.cartridge.reqWrite
+    dbg.reqAddress := gba.io.cartridge.reqAddress
+    dbg.coreEnable := gba.io.enable
+
+    val ela = Module(new EmbeddedLogicAnalyzer(new HandheldGba.ElaSignals, depth = 2048))
+    ela.io.signalClock := clock
+    ela.io.sample := true.B
+    ela.io.signals := dbg
+    ela.io.interface <> elaInterface.get
   }
 
   // Video output

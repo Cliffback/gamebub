@@ -21,6 +21,8 @@ class GBA extends Module {
     val enable = Input(Bool())
     /// Whether to enable Game Boy Player functionality
     val configGBPlayer = Input(Bool())
+    /// Cartridge debug/tuning configuration (see HandheldGba configRegCartDebug)
+    val configCartDebug = Input(UInt(16.W))
 
     /// Cartridge interface
     val cartridge = new CartridgeInterface
@@ -164,6 +166,7 @@ class GBA extends Module {
   // Cartridge controller
   val cart = Module(new CartridgeController)
   cart.io.enable := io.enable
+  cart.io.debugConfig := io.configCartDebug
   cart.io.cartridge <> io.cartridge
   mmio.targets(7) <> cart.io.mmio
   bus.io.targetPort(10) <> cart.io.busTargetRam

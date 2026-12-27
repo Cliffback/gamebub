@@ -72,6 +72,12 @@ class WaitstateControl extends Bundle {
 class CartridgeController extends Module {
   val io = IO(new Bundle {
     val enable = Input(Bool())
+    /// Cartridge debug/tuning configuration (see HandheldGba configRegCartDebug).
+    /// bit 0: safe physical save-read bus-hold precharge (only when nCS2 is high and nCS is high)
+    /// bits [3:1]: extra wait cycles added to physical save reads
+    /// bit 4: disable physical ROM long nRD strobe (legacy read timing)
+    /// bit 5: legacy physical ROM write timing (pre-combined-fix)
+    val debugConfig = Input(UInt(16.W))
 
     /// Cartridge interface
     val cartridge = new CartridgeInterface
@@ -148,7 +154,7 @@ class CartridgeController extends Module {
   val currentRequestPort = Reg(UInt(3.W))
   val currentAddress = Reg(UInt(24.W))
   val currentIsWrite = Reg(Bool())
-  val waitCounter = Reg(UInt(3.W))
+  val waitCounter = Reg(UInt(4.W))
   val romAddressAtPageEnd = currentAddress(15, 0).andR  // All 1s, highest address at page end
   val doLatchReadData = Reg(Bool())
 
@@ -193,9 +199,15 @@ class CartridgeController extends Module {
 
         // Initial burst wait: 0 [extra] cycles if total waits is 2,
         // otherwise 1. Physical cartridges: reads always a single address cycle, writes always an
-        // address cycle + a data cycle (see RomStage0).
+        // address cycle + a data cycle (see RomStage0). Debug bits 4/5 restore legacy timing.
         val physicalCart = !io.cartridge.isEmulated
-        waitCounter := Mux(physicalCart, romRequestWrite.asUInt, Mux(initialRomWait === 2.U, 0.U, 1.U))
+        val legacyInitialWait = Mux(initialRomWait === 2.U, 0.U, 1.U)
+        val legacyRomRead = io.debugConfig(4)
+        val legacyRomWrite = io.debugConfig(5)
+        waitCounter :=
+          Mux(physicalCart && !romRequestWrite && !legacyRomRead, 0.U,
+            Mux(physicalCart && romRequestWrite && !legacyRomWrite, 1.U,
+              legacyInitialWait))
       }
     } .elsewhen (ramTarget.request && reg_nCS2 === 1.U) {
       logger.debug(cf"Start Ram request addr=${ramTarget.address(15, 0)}%x wr=${ramTarget.write}")
@@ -206,6 +218,13 @@ class CartridgeController extends Module {
       when (!io.cartridge.isEmulated) {
         io.cartridge.ADLoOut := ramTarget.address(15, 0)
         io.cartridge.ADLoDir := true.B
+        // Safe bus-hold precharge before a physical save read: drive the data lines (A16-23) high
+        // in the cycle that starts the read, while nCS2 is high. Only when the ROM chip select is
+        // also high (nCS), so the precharge never overlaps an active ROM access.
+        when (!ramTarget.write && io.debugConfig(0) && reg_nCS === 1.U) {
+          io.cartridge.AHiOut := 0xFF.U
+          io.cartridge.AHiDir := true.B
+        }
       }
 
       when (io.enable) {
@@ -237,7 +256,8 @@ class CartridgeController extends Module {
 
       val wait = Mux1H(currentRequestPort, waitRomFirst)
       val physicalWrite = currentIsWrite && !io.cartridge.isEmulated
-      when (currentIsWrite && waitCounter === 0.U && (wait =/= 2.U || physicalWrite)) {
+      val legacyWriteTiming = io.debugConfig(5)
+      when (currentIsWrite && waitCounter === 0.U && (wait =/= 2.U || (physicalWrite && !legacyWriteTiming))) {
         // If this is the second cycle of a two cycle initial wait, set WDATA output.
         io.cartridge.ADLoDir := true.B
         io.cartridge.ADLoOut := romRequestDataWrite
@@ -256,9 +276,10 @@ class CartridgeController extends Module {
           // needs the data set up before nWR falls), then nWR low for at least 2 cycles (a 1 cycle
           // pulse is too short for some carts, e.g. a bootleg Emerald's ROM-area writes). This adds a
           // cycle to physical ROM writes at 3 or 2 first-access waits.
-          val longReadStrobe = !io.cartridge.isEmulated && !currentIsWrite
+          val longReadStrobe = !io.cartridge.isEmulated && !currentIsWrite && !io.debugConfig(4)
+          val oldWaitCounter = VecInit(1.U, 0.U, 0.U, 5.U)(wait)
           waitCounter := Mux(longReadStrobe, VecInit(2.U, 1.U, 0.U, 6.U)(wait),
-            Mux(physicalWrite, VecInit(1.U, 1.U, 1.U, 5.U)(wait), VecInit(1.U, 0.U, 0.U, 5.U)(wait)))
+            Mux(physicalWrite && !legacyWriteTiming, VecInit(1.U, 1.U, 1.U, 5.U)(wait), oldWaitCounter))
           when (currentIsWrite) {
             reg_nWR := 0.U
           } .otherwise {
@@ -378,7 +399,10 @@ class CartridgeController extends Module {
 
       when (io.enable) {
         state := State.RamStage1
-        waitCounter := VecInit(2.U, 1.U, 0.U, 6.U)(regWaitControl.sram)
+        val baseWaitCounter = VecInit(2.U(4.W), 1.U(4.W), 0.U(4.W), 6.U(4.W))(regWaitControl.sram)
+        val extraWaits = Mux(!io.cartridge.isEmulated && !currentIsWrite,
+          Cat(0.U(1.W), io.debugConfig(3, 1)), 0.U(4.W))
+        waitCounter := baseWaitCounter + extraWaits
         // Physical cartridges: a Flash chip latches the address when /WE falls, so drive A0-15 and the
         // data for this whole cycle first (the AD bus may have been turning around from a ROM read),
         // then pull nWR low.
