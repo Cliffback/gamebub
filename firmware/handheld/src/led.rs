@@ -1,4 +1,4 @@
-use std::sync::mpsc;
+use crate::util::channel;
 use std::sync::OnceLock;
 use std::time::Duration;
 use std::time::Instant;
@@ -6,7 +6,7 @@ use std::time::Instant;
 use embedded_hal::pwm::SetDutyCycle;
 use esp_idf_svc::hal::ledc::LedcDriver;
 
-static SENDER: OnceLock<mpsc::Sender<LedBehavior>> = OnceLock::new();
+static SENDER: OnceLock<channel::Sender<LedBehavior>> = OnceLock::new();
 
 pub type LedDriver = LedcDriver<'static>;
 
@@ -107,14 +107,16 @@ impl LedBehavior {
 
 pub struct LedController {
     led: LedDriver,
-    receiver: mpsc::Receiver<LedBehavior>,
+    receiver: channel::Receiver<LedBehavior>,
     behavior: Option<LedBehavior>,
 }
 
 impl LedController {
     pub fn start(led: LedDriver) {
-        let (sender, receiver) = mpsc::channel::<LedBehavior>();
-        SENDER.set(sender).expect("LED already initialized");
+        let (sender, receiver) = channel::channel::<LedBehavior>();
+        if SENDER.set(sender).is_err() {
+            panic!("LED already initialized");
+        }
 
         let mut controller = LedController {
             led,
@@ -129,7 +131,7 @@ impl LedController {
     }
 
     pub fn set_behavior(behavior: LedBehavior) {
-        SENDER.get().unwrap().send(behavior).unwrap();
+        SENDER.get().unwrap().send(behavior);
     }
 
     fn set_color(&mut self, color: LedColor) {
@@ -141,11 +143,11 @@ impl LedController {
     #[must_use]
     fn sleep(&mut self, duration: Duration) -> Option<()> {
         match self.receiver.recv_timeout(duration) {
-            Ok(message) => {
+            Some(message) => {
                 self.behavior = Some(message);
                 None
             }
-            Err(_) => {
+            None => {
                 // Successful sleep.
                 Some(())
             }
@@ -191,7 +193,7 @@ impl LedController {
 
         loop {
             let behavior = self.behavior.take();
-            let behavior = behavior.unwrap_or_else(|| self.receiver.recv().unwrap());
+            let behavior = behavior.unwrap_or_else(|| self.receiver.recv());
             self.do_behavior(behavior);
         }
     }

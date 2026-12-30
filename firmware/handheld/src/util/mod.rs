@@ -1,4 +1,5 @@
 pub mod background_io;
+pub mod channel;
 
 use std::{
     fs::File,

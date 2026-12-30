@@ -1,13 +1,14 @@
 //! Worker threads to do background blocking work.
 
 use std::path::PathBuf;
-use std::sync::{mpsc, OnceLock};
+use std::sync::OnceLock;
 
 use crate::core::CoreManager;
 use crate::device::drivers::fpga;
 use crate::device::Device;
 
 use crate::input::{GamepadId, InputManager, InputState};
+use crate::util::channel;
 use crate::{kvs, ui};
 
 #[derive(Debug)]
@@ -62,30 +63,31 @@ pub enum Message {
 /// Send a message to the worker threads.
 pub fn send(message: Message) {
     match SENDER.get() {
-        Some(sender) => sender.send(message).unwrap(),
+        Some(sender) => sender.send(message),
         None => log::error!("Dropping worker message {:?}", message),
     }
 }
 
 /// Start the worker threadpool. Called once during system init. Panics if called twice.
 pub fn start() {
-    let (sender, receiver) = mpsc::channel::<Message>();
-    SENDER.set(sender).expect("Worker already initialized");
+    let (sender, receiver) = channel::channel::<Message>();
+    if SENDER.set(sender).is_err() {
+        panic!("Worker already initialized");
+    }
 
     // TODO: look into reducing stack usage
     std::thread::Builder::new()
         .name("Worker".to_string())
         .stack_size(16 * 1024)
-        .spawn(move || {
-            while let Ok(message) = receiver.recv() {
-                log::debug!("Dispatch {:?}", message);
-                dispatch(message);
-            }
+        .spawn(move || loop {
+            let message = receiver.recv();
+            log::debug!("Dispatch {:?}", message);
+            dispatch(message);
         })
         .unwrap();
 }
 
-static SENDER: OnceLock<mpsc::Sender<Message>> = OnceLock::new();
+static SENDER: OnceLock<channel::Sender<Message>> = OnceLock::new();
 
 fn dispatch(message: Message) {
     match message {

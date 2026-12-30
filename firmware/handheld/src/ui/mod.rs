@@ -3,18 +3,18 @@ mod screenshot;
 pub mod slint;
 mod state;
 
+use crate::util::channel;
 use ::slint::platform::WindowAdapter;
 use ::slint::{ComponentHandle, WindowSize};
 use buttons::ButtonEvent;
 pub use buttons::{Button, ButtonMap};
 use static_cell::{ConstStaticCell, StaticCell};
 use std::path::PathBuf;
-use std::sync::{mpsc, OnceLock};
+use std::sync::OnceLock;
 use std::time::Duration;
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
-    sync::mpsc::Receiver,
     time::Instant,
 };
 
@@ -99,12 +99,12 @@ pub enum Message {
 /// Send a message to the UI thread.
 pub fn send(message: Message) {
     match SENDER.get() {
-        Some(sender) => sender.send(message).unwrap(),
+        Some(sender) => sender.send(message),
         None => log::error!("Dropping UI message"),
     }
 }
 
-static SENDER: OnceLock<mpsc::Sender<Message>> = OnceLock::new();
+static SENDER: OnceLock<channel::Sender<Message>> = OnceLock::new();
 
 /// Line renderer that renders to the FPGA
 struct FpgaLineRenderer<'a, 'b, 'c> {
@@ -144,7 +144,7 @@ pub struct UI {
     framebuffer: &'static mut [Argb1555],
     lcd_line_buffer: &'static mut [u8],
     window: Rc<MinimalSoftwareWindow>,
-    message_queue: Receiver<Message>,
+    message_queue: channel::Receiver<Message>,
     root: slint::MainWindow,
     state: &'static RefCell<UiState>,
     button_event_detector: buttons::ButtonEventDetector,
@@ -173,8 +173,10 @@ impl UI {
 
         let idle_timer = Timer::default();
 
-        let (sender, receiver) = mpsc::channel::<Message>();
-        SENDER.set(sender).expect("UI already initialized");
+        let (sender, receiver) = channel::channel::<Message>();
+        if SENDER.set(sender).is_err() {
+            panic!("UI already initialized");
+        }
 
         let framebuffer = FRAMEBUFFER.take();
         framebuffer.fill(Argb1555::from_rgb(0, 0, 0));
@@ -310,7 +312,7 @@ impl UI {
             // Process messages.
             while let Some(message) = pending_message {
                 self.dispatch_message(message);
-                pending_message = self.message_queue.try_recv().ok();
+                pending_message = self.message_queue.try_recv();
             }
             for button_event in self.button_event_detector.update(None) {
                 self.restore_brightness();
@@ -352,10 +354,10 @@ impl UI {
             if !self.window.has_active_animations() {
                 match ::slint::platform::duration_until_next_timer_update() {
                     Some(duration) => {
-                        pending_message = self.message_queue.recv_timeout(duration).ok();
+                        pending_message = self.message_queue.recv_timeout(duration);
                     }
                     None => {
-                        pending_message = self.message_queue.recv().ok();
+                        pending_message = Some(self.message_queue.recv());
                     }
                 }
             }
