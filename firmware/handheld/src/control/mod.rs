@@ -2,11 +2,15 @@
 
 use std::time::Duration;
 
+use esp_idf_svc::hal::units::Hertz;
 use esp_idf_svc::timer::EspTaskTimerService;
 
 use crate::{
     device::{
-        drivers::usb::{self, control::Request},
+        drivers::{
+            fpga,
+            usb::{self, control::Request},
+        },
         Device,
     },
     hwinfo,
@@ -29,6 +33,23 @@ const REQUEST_GAMEPAD_DATA: u8 = 6;
 
 const REQUEST_LCD_DEBUG: u8 = 8;
 
+/// Read FPGA memory. The address is split over wIndex (high) and wValue (low).
+pub const REQUEST_FPGA_READ: u8 = 9;
+
+/// Word size for reading a memory region, or None if it can't be read over USB.
+fn fpga_read_word_size(address: u32, length: u32) -> Option<fpga::FpgaSpiWordSize> {
+    let end = address.checked_add(length)?;
+    match address {
+        // External SRAM (512 KiB). The GBA core keeps EWRAM in the upper half.
+        0x4000_0000..=0x4007_FFFF if end <= 0x4008_0000 => Some(fpga::FpgaSpiWordSize::Bits16),
+        // Framework registers
+        0xF100_0000..=0xF100_FFFF if end <= 0xF101_0000 => Some(fpga::FpgaSpiWordSize::Bits32),
+        // Last complete frame, for cores with up to 16 bits per pixel
+        0xF300_0000..=0xF3FF_FFFF if end <= 0xF400_0000 => Some(fpga::FpgaSpiWordSize::Bits16),
+        _ => None,
+    }
+}
+
 /// Handle a control request where data is sent to the host (IN).
 pub fn handle_control_in<'a>(request: &Request, buf: &'a mut [u8]) -> Result<&'a [u8], ()> {
     match request.request {
@@ -42,6 +63,24 @@ pub fn handle_control_in<'a>(request: &Request, buf: &'a mut [u8]) -> Result<&'a
             buf[15] = crate::fwinfo::FIRMWARE_VERSION.major;
             buf[16..24].copy_from_slice(&crate::fwinfo::GIT_COMMIT_BYTES[0..8]);
             Ok(&buf[0..24])
+        }
+        REQUEST_FPGA_READ => {
+            let length = request.length as usize;
+            let address = ((request.index as u32) << 16) | (request.value as u32);
+            if length == 0 || length > buf.len() || length % 4 != 0 || address % 4 != 0 {
+                return Err(());
+            }
+            let word_size = fpga_read_word_size(address, length as u32).ok_or(())?;
+            Device::lock()
+                .fpga
+                .spi_read(
+                    Some(Hertz(10_000_000)),
+                    fpga::SpiCommand::new(word_size),
+                    address,
+                    &mut buf[..length],
+                )
+                .map_err(|_| ())?;
+            Ok(&buf[..length])
         }
         _ => Err(()),
     }

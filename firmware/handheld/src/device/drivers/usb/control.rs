@@ -85,7 +85,12 @@ pub extern "C" fn tud_vendor_control_xfer_cb(
     let request = Request::from(unsafe { *raw_request });
     assert!(request.request_type == RequestType::Vendor);
 
-    if request.recipient != Recipient::Interface || request.index != VENDOR_INTERFACE {
+    // FPGA reads carry part of the address in wIndex, so it isn't an interface number there.
+    let is_fpga_read =
+        request.direction == Direction::In && request.request == crate::control::REQUEST_FPGA_READ;
+    if request.recipient != Recipient::Interface
+        || (!is_fpga_read && request.index != VENDOR_INTERFACE)
+    {
         return false;
     }
 
